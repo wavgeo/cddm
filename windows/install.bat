@@ -1,87 +1,64 @@
 @echo off
 setlocal EnableDelayedExpansion
+title CDDM Live v1.1 - Windows Installer
 
-title CDDM Live - Windows Installer
-echo ==========================================================
-echo            CDDM Live Windows Installation Gate            
-echo ==========================================================
+set "ROOT_DIR=%~dp0"
+if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
+set "PROG_DIR=%ROOT_DIR%\program"
+set "VENV_DIR=%ROOT_DIR%\venv"
+set "ICO_FILE=%PROG_DIR%\cddis_icon.ico"
 
-:: 1. Authorization check
-set /p "USER_INPUT=Enter authorization key to install CDDM: "
-if not "!USER_INPUT!"=="123456" (
-    echo.
-    echo [ERROR] Unauthorized: Invalid key. Installation aborted.
-    pause
-    exit /b 1
-)
-
+echo ============================================================================
+echo   CDDM Live v1.1 - NASA CDDIS GNSS Archive Monitor (Windows Setup)
+echo ============================================================================
 echo.
-echo [OK] Authorized. Proceeding with installation...
-echo ==========================================================
 
-cd /d "%~dp0"
-
-:: Load optional institutional proxy from proxy.conf if present
-if exist "proxy.conf" (
-    for /f "usebackq tokens=1,* delims==" %%A in ("proxy.conf") do (
-        set "KEY=%%A"
-        if /i "!KEY!"=="HTTP_PROXY" set "HTTP_PROXY=%%B"
-        if /i "!KEY!"=="HTTPS_PROXY" set "HTTPS_PROXY=%%B"
-    )
-    if defined HTTPS_PROXY echo [INFO] Using proxy from proxy.conf: !HTTPS_PROXY!
-)
-
-:: 2. Check for Python
-where python >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [ERROR] Python is not installed or not added to PATH.
-    echo Please install Python 3.10+ from python.org and check "Add python.exe to PATH".
+python --version >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Python 3 was not found in PATH. Please install Python 3.10+ first.
     pause
     exit /b 1
 )
 
-:: 3. Setup Virtual Environment
-if not exist "venv\Scripts\python.exe" (
-    echo Creating virtual environment...
-    python -m venv venv
-    if !errorlevel! neq 0 (
-        echo [ERROR] Failed to create Python virtual environment.
-        pause
-        exit /b 1
-    )
-)
-
-:: 4. Upgrade pip and install requirements
-echo Installing Python dependencies (PySide6, requests, certifi)...
-venv\Scripts\python.exe -m pip install --upgrade pip
-if !errorlevel! neq 0 (
-    echo [ERROR] Failed to upgrade pip. Check your internet or proxy.conf settings.
-    pause
-    exit /b 1
-)
-
-if exist "requirements.txt" (
-    venv\Scripts\pip.exe install -r requirements.txt
+if not exist "%VENV_DIR%\Scripts\python.exe" (
+    echo [1/4] Creating Python virtual environment...
+    python -m venv "%VENV_DIR%"
 ) else (
-    venv\Scripts\pip.exe install "PySide6>=6.5.0" "requests>=2.28.0" "certifi>=2023.5.7"
+    echo [1/4] Virtual environment already exists.
 )
 
-if !errorlevel! neq 0 (
-    echo [ERROR] Failed to install required Python packages.
-    pause
-    exit /b 1
-)
+echo [2/4] Installing required Python packages (PySide6, requests)...
+"%VENV_DIR%\Scripts\python.exe" -m pip install --upgrade pip >nul
+"%VENV_DIR%\Scripts\python.exe" -m pip install PySide6 requests pillow
 
-:: 5. Configure Windows Desktop Shortcut with .ico Icon
-set "ICON_PATH=%~dp0program\cddis_icon.ico"
-set "TARGET=%~dp0run_cddm.bat"
-for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do set "SHORTCUT=%%D\CDDM Live.lnk"
+echo [3/4] Generating multi-resolution Windows application icon...
+"%VENV_DIR%\Scripts\python.exe" -c "import os; from PIL import Image; p=r'%PROG_DIR%\cddis_icon.png'; o=r'%ICO_FILE%'; Image.open(p).convert('RGBA').save(o, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)]) if os.path.exists(p) else None"
 
-powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('%SHORTCUT%'); $s.TargetPath = '%TARGET%'; $s.WorkingDirectory = '%~dp0'; if (Test-Path '%ICON_PATH%') { $s.IconLocation = '%ICON_PATH%' }; $s.Save()"
+echo [4/4] Creating Start Menu, Desktop, and Windows Startup shortcuts...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$ws = New-Object -ComObject WScript.Shell; " ^
+  "$pyw = '%VENV_DIR%\Scripts\pythonw.exe'; " ^
+  "$scr = '%PROG_DIR%\cddis_monitor.py'; " ^
+  "$wrk = '%ROOT_DIR%'; " ^
+  "$ico = '%ICO_FILE%,0'; " ^
+  "$targets = @(" ^
+  "  @{ Path = \"$env:APPDATA\Microsoft\Windows\Start Menu\Programs\CDDM Live.lnk\"; Args = \"`\"$scr`\"\" }," ^
+  "  @{ Path = \"$env:USERPROFILE\Desktop\CDDM Live.lnk\"; Args = \"`\"$scr`\"\" }," ^
+  "  @{ Path = \"$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\CDDM Live.lnk\"; Args = \"`\"$scr`\" --autostart\" }" ^
+  "); " ^
+  "foreach ($t in $targets) { " ^
+  "  $s = $ws.CreateShortcut($t.Path); " ^
+  "  $s.TargetPath = $pyw; " ^
+  "  $s.Arguments = $t.Args; " ^
+  "  $s.WorkingDirectory = $wrk; " ^
+  "  $s.Description = 'CDDM Live v1.1 - NASA CDDIS GNSS Monitor'; " ^
+  "  if (Test-Path '%ICO_FILE%') { $s.IconLocation = $ico }; " ^
+  "  $s.Save(); " ^
+  "}; " ^
+  "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ShellUtil { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int eventId, int flags, IntPtr item1, IntPtr item2); }'; " ^
+  "[ShellUtil]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)"
 
 echo.
-echo ==========================================================
 echo [SUCCESS] Installation complete!
-echo - Run 'run_cddm.bat' or launch 'CDDM Live' from your Desktop.
-echo ==========================================================
+echo You can now launch "CDDM Live" from the Windows Start Menu or Desktop.
 pause

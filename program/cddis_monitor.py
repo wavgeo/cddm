@@ -175,6 +175,81 @@ def play_alert_sound():
     QtWidgets.QApplication.beep()
 
 
+def set_windows_app_user_model_id():
+    """Bind process to a unique AppUserModelID before QApplication so Windows taskbar uses CDDM's icon instead of pythonw.exe."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("wavgeo.cddm.live.v1")
+        except Exception:
+            pass
+
+
+def get_app_icon():
+    """Return QIcon preferring .ico on Windows and .png on Linux."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = ["cddis_icon.ico", "cddis_icon.png"] if sys.platform == "win32" else ["cddis_icon.png", "cddis_icon.ico"]
+    for name in candidates:
+        p = os.path.join(base_dir, name)
+        if os.path.exists(p):
+            ico = QtGui.QIcon(p)
+            if not ico.isNull():
+                return ico
+    return QtGui.QIcon()
+
+
+def install_windows_autostart(enable=True):
+    """Create or remove the Windows Startup folder shortcut and refresh Shell icon cache."""
+    if sys.platform != "win32":
+        return
+    try:
+        import subprocess
+        startup_dir = os.path.join(
+            os.environ.get("APPDATA", ""),
+            "Microsoft", "Windows", "Start Menu", "Programs", "Startup"
+        )
+        if not os.path.isdir(startup_dir):
+            return
+        lnk_path = os.path.join(startup_dir, "CDDM Live.lnk")
+        if not enable:
+            if os.path.exists(lnk_path):
+                os.remove(lnk_path)
+            return
+
+        script_path = os.path.abspath(__file__)
+        prog_dir = os.path.dirname(script_path)
+        root_dir = os.path.dirname(prog_dir)
+        pyw = os.path.join(root_dir, "venv", "Scripts", "pythonw.exe")
+        if not os.path.exists(pyw):
+            pyw = os.path.join(root_dir, "venv", "Scripts", "python.exe")
+        ico_path = os.path.join(prog_dir, "cddis_icon.ico")
+
+        ps_lnk = lnk_path.replace("'", "''")
+        ps_pyw = pyw.replace("'", "''")
+        ps_scr = script_path.replace("'", "''")
+        ps_wrk = root_dir.replace("'", "''")
+        ps_ico = ico_path.replace("'", "''")
+
+        ps_cmd = (
+            f"$ws = New-Object -ComObject WScript.Shell; "
+            f"$s = $ws.CreateShortcut('{ps_lnk}'); "
+            f"$s.TargetPath = '{ps_pyw}'; "
+            f"$s.Arguments = '\"{ps_scr}\" --autostart'; "
+            f"$s.WorkingDirectory = '{ps_wrk}'; "
+            f"$s.Description = 'CDDM Live v1.1 - NASA CDDIS GNSS Monitor'; "
+            f"if (Test-Path '{ps_ico}') {{ $s.IconLocation = '{ps_ico},0' }}; "
+            f"$s.Save()"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd], capture_output=True)
+        try:
+            import ctypes
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def install_linux_autostart(enable=True):
     autostart_dir = os.path.expanduser("~/.config/autostart")
     desktop_file = os.path.join(autostart_dir, "cddis_monitor.desktop")
@@ -956,30 +1031,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.settings.setValue("autostart", enabled)
         self.settings.sync()
         if sys.platform == "win32":
-            try:
-                startup_dir = os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
-                lnk_path = os.path.join(startup_dir, "CDDM Live.lnk")
-                if not enabled:
-                    if os.path.exists(lnk_path):
-                        os.remove(lnk_path)
-                elif os.path.isdir(startup_dir):
-                    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                    pyw = os.path.join(root_dir, "venv", "Scripts", "pythonw.exe")
-                    script = os.path.abspath(__file__)
-                    ico = os.path.join(os.path.dirname(script), "cddis_icon.ico")
-                    if os.path.exists(pyw):
-                        ps_cmd = (
-                            f"$ws = New-Object -ComObject WScript.Shell; "
-                            f"$s = $ws.CreateShortcut('{lnk_path}'); "
-                            f"$s.TargetPath = '{pyw}'; "
-                            f"$s.Arguments = '\"{script}\" --autostart'; "
-                            f"$s.WorkingDirectory = '{root_dir}'; "
-                            f"if (Test-Path '{ico}') {{ $s.IconLocation = '{ico}' }}; "
-                            f"$s.Save()"
-                        )
-                        subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True)
-            except Exception:
-                pass
+            install_windows_autostart(enabled)
         else:
             install_linux_autostart(enabled)
 
@@ -2611,6 +2663,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_daily_report_date = None
 
         self.setWindowTitle("CDDM Live v1.1")
+        mw_ico = get_app_icon()
+        if not mw_ico.isNull():
+            self.setWindowIcon(mw_ico)
         self.resize(1340, 890)
 
         # 1. Build UI widgets first
@@ -3037,8 +3092,12 @@ International GNSS Service (IGS).
         top_split = QtWidgets.QHBoxLayout()
 
         panel = QtWidgets.QGroupBox("Monitor Configuration")
-        panel.setFixedWidth(390)
+        panel.setFixedWidth(435)
         form = QtWidgets.QFormLayout(panel)
+        form.setContentsMargins(12, 14, 12, 10)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(7)
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
 
         self.type_box = QtWidgets.QComboBox()
         self.type_box.addItems(DATA_TYPES.keys())
@@ -3181,6 +3240,7 @@ International GNSS Service (IGS).
 
         self.start_stop_btn = QtWidgets.QPushButton("▶ Start Monitoring")
         self.start_stop_btn.setFixedHeight(34)
+        self.start_stop_btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.start_stop_btn.setStyleSheet("""
             QPushButton {
                 background-color: #2e7d32;
@@ -3195,12 +3255,17 @@ International GNSS Service (IGS).
         self.start_stop_btn.clicked.connect(self.toggle_monitoring)
 
         self.check_btn = QtWidgets.QPushButton("Scan Julian Day Now (Single Run)")
+        self.check_btn.setFixedHeight(28)
         self.check_btn.clicked.connect(self.run_check)
 
         self.export_btn = QtWidgets.QPushButton("Export Results to CSV")
+        self.export_btn.setFixedHeight(28)
+        self.export_btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.export_btn.clicked.connect(self.export_csv)
 
         self.clear_btn = QtWidgets.QPushButton("Clear Alerts")
+        self.clear_btn.setFixedHeight(28)
+        self.clear_btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.clear_btn.clicked.connect(self._handle_clear_alerts)
 
         self.about_btn = QtWidgets.QPushButton("Help & Documentation")
@@ -3575,7 +3640,7 @@ International GNSS Service (IGS).
         # Properly assemble layout hierarchy into top_split and root_v
         top_split.addWidget(panel)
         top_split.addLayout(right, 1)
-        root_v.addLayout(top_split, 1)
+        root_v.addLayout(top_split, 3)
 
         doy_strip_group = QtWidgets.QGroupBox("Archive History")
         doy_strip_v = QtWidgets.QVBoxLayout(doy_strip_group)
@@ -4231,7 +4296,6 @@ International GNSS Service (IGS).
                     background-color: #2e7d32;
                     color: white;
                     font-weight: bold;
-                    padding: 8px;
                     border-radius: 4px;
                 }
                 QPushButton:hover {
