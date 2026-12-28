@@ -29,7 +29,7 @@ else
     echo "No proxy configuration detected."
     read -p "Are you behind an institutional proxy (e.g., CSIR)? [y/N]: " IS_INST
     if [[ "$IS_INST" =~ ^[Yy] ]]; then
-        read -p "Enter proxy URL (e.g., http://14.139.134.20:3128): " USER_PROXY
+        read -p "Enter proxy URL (e.g., http://proxy.example.com:3128): " USER_PROXY
         if [ -n "$USER_PROXY" ]; then
             echo "$USER_PROXY" > proxy.conf
             PROXY_URL="$USER_PROXY"
