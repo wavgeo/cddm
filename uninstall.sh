@@ -8,6 +8,7 @@ echo "          CDDM Live v1.1 — Clean Uninstaller             "
 echo "=========================================================="
 
 # 1. Remove Linux desktop autostart entry
+rm -f "$HOME/.config/autostart/cddm.desktop"
 AUTOSTART_FILE="$HOME/.config/autostart/cddis_monitor.desktop"
 if [ -f "$AUTOSTART_FILE" ]; then
     rm -f "$AUTOSTART_FILE"
