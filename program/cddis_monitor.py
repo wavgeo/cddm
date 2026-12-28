@@ -1057,7 +1057,7 @@ class ArchiveGapAnalyzerDialog(QtWidgets.QDialog):
         self.base_dir = base_dir
         self.stations = stations
         self.current_year = current_year
-        self.setWindowTitle("Offline Archive Gap & Missing-Hours Analyzer")
+        self.setWindowTitle("Offline Gap Analyzer")
         self.resize(880, 560)
         self.setStyleSheet("""
             QDialog { background-color: #ffffff; color: #1e293b; }
@@ -1156,7 +1156,7 @@ class ArchiveGapAnalyzerDialog(QtWidgets.QDialog):
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         layout.addWidget(self.table)
 
-        self.status_lbl = QtWidgets.QLabel("Ready to scan offline reports.")
+        self.status_lbl = QtWidgets.QLabel("Ready to run gap audit.")
         layout.addWidget(self.status_lbl)
 
 
@@ -2637,7 +2637,7 @@ class MainWindow(QtWidgets.QMainWindow):
         "Station",
         "Hour / Slot (UTC)",
         "Status",
-        "Uploaded File(s)",
+        "Uploaded File",
         "Files",
         "Size",
         "Last-Modified",
@@ -3056,6 +3056,56 @@ International GNSS Service (IGS).
         self.setCentralWidget(central)
         # Menu Bar Construction
         menubar = self.menuBar()
+        menubar.setStyleSheet("""
+            QMenuBar {
+                background: transparent;
+                border: none;
+                spacing: 6px;
+                padding: 2px 4px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QMenuBar::item {
+                background-color: rgba(255, 255, 255, 0.90);
+                color: #1f2937;
+                border: 1px solid #d1d5db;
+                border-radius: 12px;
+                padding: 4px 14px;
+                margin: 2px 2px;
+            }
+            QMenuBar::item:selected {
+                background-color: #e0f2fe;
+                color: #0369a1;
+                border: 1px solid #7dd3fc;
+            }
+            QMenuBar::item:pressed {
+                background-color: #bae6fd;
+                color: #0c4a6e;
+                border: 1px solid #38bdf8;
+            }
+            QMenu {
+                background-color: #ffffff;
+                color: #1f2937;
+                border: 1px solid #d1d5db;
+                border-radius: 10px;
+                padding: 6px;
+                font-size: 12px;
+            }
+            QMenu::item {
+                padding: 7px 18px;
+                border-radius: 6px;
+                margin: 1px 2px;
+            }
+            QMenu::item:selected {
+                background-color: #eff6ff;
+                color: #1d4ed8;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #e5e7eb;
+                margin: 4px 8px;
+            }
+        """)
         custom_act = menubar.addAction("Custom Scan")
         custom_act.triggered.connect(self.open_custom_scan_dialog)
         help_menu = menubar.addMenu("&Help && Info")
@@ -3149,8 +3199,8 @@ International GNSS Service (IGS).
         self.stations.textEdited.connect(_on_txt_change)
         st_container.addLayout(stn_h_layout)
 
-        self.mode_live = QtWidgets.QRadioButton("Live Today (00..Now UTC)")
-        self.mode_doy = QtWidgets.QRadioButton("Specific Julian Day")
+        self.mode_live = QtWidgets.QRadioButton("Live Today")
+        self.mode_doy = QtWidgets.QRadioButton("Specific DOY")
         self.mode_live.setChecked(True)
         mode_box = QtWidgets.QHBoxLayout()
         mode_box.addWidget(self.mode_live)
@@ -3268,81 +3318,10 @@ International GNSS Service (IGS).
         self.clear_btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.clear_btn.clicked.connect(self._handle_clear_alerts)
 
-        self.about_btn = QtWidgets.QPushButton("Help & Documentation")
-        self.about_btn.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
-        self.about_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #f8f9fa;
-                color: #343a40;
-                font-weight: 500;
-                font-size: 11px;
-                border: 1px solid #ced4da;
-                border-radius: 6px;
-                padding: 6px 14px;
-                text-align: center;
-            }
-            QPushButton:hover {
-                background-color: #e9ecef;
-                color: #212529;
-                border-color: #adb5bd;
-            }
-            QPushButton:pressed {
-                background-color: #dee2e6;
-            }
-            QPushButton::menu-indicator {
-                subcontrol-origin: padding;
-                subcontrol-position: center right;
-                right: 10px;
-                width: 10px;
-            }
-        """)
-        about_menu = QtWidgets.QMenu(self)
-        about_menu.setStyleSheet("""
-            QMenu {
-                background-color: #ffffff;
-                color: #212529;
-                border: 1px solid #ced4da;
-                border-radius: 6px;
-                padding: 4px;
-                font-size: 11px;
-            }
-            QMenu::item {
-                padding: 6px 18px 6px 10px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: #0071e3;
-                color: #ffffff;
-            }
-            QMenu::separator {
-                height: 1px;
-                background-color: #e9ecef;
-                margin: 4px 6px;
-            }
-        """)
-
-        doc_act = about_menu.addAction("Documentation & User Guide")
-        doc_act.triggered.connect(self._show_how_to_use_dialog)
-
-        about_act = about_menu.addAction("About CDDM")
-        about_act.triggered.connect(getattr(self, "_show_software_dialog", getattr(self, "_show_about_software_dialog", getattr(self, "show_about_dialog", None))))
-
-        author_act = about_menu.addAction("Author Information")
-        author_act.triggered.connect(self._show_author_info_dialog)
-
-        about_menu.addSeparator()
-
-        license_act = about_menu.addAction("License & Terms")
-        license_act.triggered.connect(self._show_license_dialog)
-
-        self.about_btn.setMenu(about_menu)
-        self.about_btn.clicked.connect(self.show_about_dialog)
-
         form.addRow(self.start_stop_btn)
 # form.addRow(self.check_btn) -- removed duplicate
         form.addRow(self.export_btn)
         form.addRow(self.clear_btn)
-        form.addRow(self.about_btn)
 
         right = QtWidgets.QVBoxLayout()
 
@@ -4564,7 +4543,7 @@ International GNSS Service (IGS).
                 """)
             y = self.year_spin.value()
             d = self.doy_spin.value()
-            self.log(f"Switched to Specific Julian Day Mode ({y} DOY {d:03d}). Background auto-scan paused.")
+            self.log(f"Switched to Specific DOY Mode ({y} DOY {d:03d}). Background auto-scan paused.")
 
         self._save_settings()
         
@@ -5447,7 +5426,7 @@ International GNSS Service (IGS).
                 writer = csv.writer(f)
                 writer.writerow([
                     "Station", "Year", "Julian Day (DOY)", "Hour (UTC)",
-                    "Status", "Uploaded File(s)", "Files Count", "Size (KB)",
+                    "Status", "Uploaded File", "Files Count", "Size (KB)",
                     "Last-Modified", "Checked (UTC)", "IST", "Archive URL"
                 ])
                 for r in self.latest_rows:
