@@ -27,7 +27,7 @@ elif [ -f "proxy.conf" ]; then
     fi
 else
     echo "No proxy configuration detected."
-    read -p "Are you behind an institutional proxy (e.g., CSIR)? [y/N]: " IS_INST
+    read -p "Are you behind an institutional proxy (e.g., corporate or university network)? [y/N]: " IS_INST
     if [[ "$IS_INST" =~ ^[Yy] ]]; then
         read -p "Enter proxy URL (e.g., http://proxy.example.com:3128): " USER_PROXY
         if [ -n "$USER_PROXY" ]; then
