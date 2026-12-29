@@ -264,7 +264,10 @@ def install_linux_autostart(enable=True):
     os.makedirs(autostart_dir, exist_ok=True)
     root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     launcher_sh = os.path.join(root_dir, "run_cddm.sh")
-    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.png")
+    _ico_name = "cddis_icon.ico" if sys.platform == "win32" else "cddis_icon.png"
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), _ico_name)
+    if not os.path.exists(icon_path):
+        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico" if sys.platform == "win32" and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico")) else "cddis_icon.png")
 
     # If run_cddm.sh exists, launch via it to preserve virtual environment
     if os.path.exists(launcher_sh):
@@ -668,7 +671,7 @@ class LoginDialog(QtWidgets.QDialog):
     def __init__(self, parent=None, is_autostart=False):
         super().__init__(parent)
         self.setWindowTitle("CDDIS Login")
-        self.setWindowIcon(QtGui.QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.png")))
+        self.setWindowIcon(QtGui.QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico" if sys.platform == "win32" and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico")) else "cddis_icon.png")))
         self.setMinimumWidth(450)
         self.session = None
         self.worker = None
@@ -2207,7 +2210,11 @@ class CustomScanDialog(QtWidgets.QDialog):
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
         hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        for _col_idx in range(len(self.COLS)):
+            if _col_idx == 3:  # Uploaded File column stretches/scrolls
+                hh.setSectionResizeMode(_col_idx, QtWidgets.QHeaderView.Interactive)
+            else:
+                hh.setSectionResizeMode(_col_idx, QtWidgets.QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
@@ -2647,7 +2654,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, session, is_autostart=False):
         super().__init__()
         self.TIMEZONES = TIMEZONES
-        self.setWindowIcon(QtGui.QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.png")))
+        self.setWindowIcon(QtGui.QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico" if sys.platform == "win32" and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico")) else "cddis_icon.png")))
         QtCore.QCoreApplication.setApplicationName("CDDM")
         self.session = session
         self.is_autostart = is_autostart
@@ -2692,7 +2699,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.daily_report_timer.timeout.connect(self._check_daily_report_trigger)
         self.daily_report_timer.start(30000)
 
-        initial_icon = QtGui.QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.png"))
+        initial_icon = QtGui.QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico" if sys.platform == "win32" and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico")) else "cddis_icon.png"))
         self.setWindowIcon(initial_icon)
         self.tray = None
         if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
@@ -3305,16 +3312,16 @@ International GNSS Service (IGS).
         self.start_stop_btn.clicked.connect(self.toggle_monitoring)
 
         self.check_btn = QtWidgets.QPushButton("Scan Julian Day Now (Single Run)")
-        self.check_btn.setFixedHeight(28)
+        self.check_btn.setMinimumHeight(34)
         self.check_btn.clicked.connect(self.run_check)
 
         self.export_btn = QtWidgets.QPushButton("Export Results to CSV")
-        self.export_btn.setFixedHeight(28)
+        self.export_btn.setMinimumHeight(34)
         self.export_btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.export_btn.clicked.connect(self.export_csv)
 
         self.clear_btn = QtWidgets.QPushButton("Clear Alerts")
-        self.clear_btn.setFixedHeight(28)
+        self.clear_btn.setMinimumHeight(34)
         self.clear_btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.clear_btn.clicked.connect(self._handle_clear_alerts)
 
@@ -3528,7 +3535,7 @@ International GNSS Service (IGS).
         
         # Corner Action Button: Top-right refresh button for live monitoring
         self.btn_live_refresh = QtWidgets.QPushButton("🔄 Refresh Live")
-        self.btn_live_refresh.setToolTip("Force an immediate live check on CDDIS servers for today's hours (bypassing cache)")
+        self.btn_live_refresh.setToolTip("Recheck MISSING/PENDING live hours on CDDIS (Shift+Click for full force rescan)")
         self.btn_live_refresh.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
         self.btn_live_refresh.setStyleSheet("""
             QPushButton {
@@ -4591,12 +4598,16 @@ International GNSS Service (IGS).
         return [base_day + dt.timedelta(hours=h) for h in range(24)]
 
     def refresh_live_now(self):
-        """Forces an immediate, fresh live scan of today's hours from CDDIS (bypassing cache)."""
+        """Refreshes live hours: rechecks MISSING/PENDING only (Shift+Click for full force rescan)."""
         if self.worker and self.worker.isRunning():
             self.statusBar().showMessage("A scan is already in progress...", 3000)
             return
-        self.log("Manual Live Refresh triggered: Querying all today's hours fresh from CDDIS...")
-        self.run_check(force_fresh=True)
+        force_full = bool(QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ShiftModifier)
+        if force_full:
+            self.log("Manual Live Refresh (Shift+Click): Force-rescanning all today's hours from CDDIS...")
+        else:
+            self.log("Manual Live Refresh: Rechecking only MISSING/PENDING hours from CDDIS...")
+        self.run_check(force_fresh=force_full)
 
     def on_check_btn_clicked(self):
         if self.mode_live.isChecked():
@@ -5568,6 +5579,12 @@ def main():
     from PySide6 import QtNetwork
     is_autostart = "--autostart" in sys.argv
 
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("wavgeo.cddm.live.1.1")
+        except Exception:
+            pass
     sys.argv[0] = "cddm"
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -5601,7 +5618,7 @@ def main():
 
     instance_server.newConnection.connect(_on_second_launch)
     app.setDesktopFileName("cddm")
-    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.png")
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico" if sys.platform == "win32" and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cddis_icon.ico")) else "cddis_icon.png")
     if os.path.exists(icon_path):
         app.setWindowIcon(QtGui.QIcon(icon_path))
     app.setApplicationName("CDDM Live v1.1")
