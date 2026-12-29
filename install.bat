@@ -77,10 +77,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ico = '%ICO_FILE%,0'; " ^
   "$targets = @(" ^
   "  @{ Path = \"$env:APPDATA\Microsoft\Windows\Start Menu\Programs\CDDM Live.lnk\"; Args = \"`\"$scr`\"\" }," ^
-  "  @{ Path = \"$env:USERPROFILE\Desktop\CDDM Live.lnk\"; Args = \"`\"$scr`\"\" }," ^
+  "  @{ Path = $(Join-Path ([Environment]::GetFolderPath(\"Desktop\")) \"CDDM Live.lnk\"); Args = \"`\"$scr`\"\" }," ^
   "  @{ Path = \"$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\CDDM Live.lnk\"; Args = \"`\"$scr`\" --autostart\" }" ^
   "); " ^
-  "foreach ($t in $targets) { " ^
+  "foreach ($t in $targets) { $dir = Split-Path -Parent $t.Path; if (!(Test-Path $dir)) { continue }; " ^
   "  $s = $ws.CreateShortcut($t.Path); " ^
   "  $s.TargetPath = $pyw; " ^
   "  $s.Arguments = $t.Args; " ^
