@@ -3286,14 +3286,50 @@ International GNSS Service (IGS).
         form.addRow("Data type", self.type_box)
         form.addRow("Stations", st_container)
         form.addRow("Scan Mode", mode_box)
-        form.addRow("Year (UTC)", self.year_spin)
-        form.addRow("Julian Day (DOY)", doy_row)
+
+        # Show Year & DOY rows only when Specific DOY is selected
+        self.doy_inputs_widget = QtWidgets.QWidget()
+        doy_inputs_form = QtWidgets.QFormLayout(self.doy_inputs_widget)
+        doy_inputs_form.setContentsMargins(0, 0, 0, 0)
+        doy_inputs_form.setSpacing(6)
+        doy_inputs_form.addRow("Year (UTC)", self.year_spin)
+        doy_inputs_form.addRow("Julian Day (DOY)", doy_row)
+        form.addRow(self.doy_inputs_widget)
+
         form.addRow("Calendar Date", self.doy_preview_lbl)
-        form.addRow("Audit History From", track_box)
-        form.addRow("Live Interval", self.interval)
-        form.addRow("Grace Period", self.grace)
-        form.addRow("Audio Alert", self.sound_chk)
-        form.addRow("Station Folders Root", path_box)
+
+        # Collapsible Advanced Settings panel
+        self.adv_toggle_btn = QtWidgets.QToolButton()
+        self.adv_toggle_btn.setText("▸ Advanced Settings")
+        self.adv_toggle_btn.setCheckable(True)
+        self.adv_toggle_btn.setChecked(False)
+        self.adv_toggle_btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
+        self.adv_toggle_btn.setStyleSheet(
+            "QToolButton { border: none; color: #1565c0; font-weight: 600; padding: 4px 0; text-align: left; }"
+            "QToolButton:hover { color: #0d47a1; }"
+        )
+
+        self.adv_panel = QtWidgets.QWidget()
+        adv_form = QtWidgets.QFormLayout(self.adv_panel)
+        adv_form.setContentsMargins(0, 4, 0, 4)
+        adv_form.setSpacing(6)
+        adv_form.addRow("Audit History From", track_box)
+        adv_form.addRow("Live Interval", self.interval)
+        adv_form.addRow("Grace Period", self.grace)
+        adv_form.addRow("Audio Alert", self.sound_chk)
+        adv_form.addRow("Station Folders Root", path_box)
+        self.adv_panel.setVisible(False)
+
+        def _toggle_adv(checked):
+            self.adv_panel.setVisible(checked)
+            self.adv_toggle_btn.setText("▾ Advanced Settings" if checked else "▸ Advanced Settings")
+
+        self.adv_toggle_btn.toggled.connect(_toggle_adv)
+        self.mode_doy.toggled.connect(self.doy_inputs_widget.setVisible)
+        self.doy_inputs_widget.setVisible(self.mode_doy.isChecked())
+
+        form.addRow(self.adv_toggle_btn)
+        form.addRow(self.adv_panel)
 
         self.start_stop_btn = QtWidgets.QPushButton("▶ Start Monitoring")
         self.start_stop_btn.setFixedHeight(34)
