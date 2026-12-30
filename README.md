@@ -19,6 +19,8 @@ An autonomous desktop verification engine designed for geodesy and seismology pi
 * **Automated Daily 24h Fallback:** Verifies daily composite archives (`*.crx.gz`) when real-time hourly telemetry experiences drops.
 * **Dual-Platform Desktop Integration:** Native launchers for Ubuntu desktop (`.desktop`) and Windows desktop (`.lnk`).
 * **Display-Aware CSV Export:** Generates missing-hours CSV reports filtered to visible records.
+- **Click-to-Retry Missing Slots:** Click any `MISSING` row in **All Stations** or a per-station tab to run a single-slot background re-scan (`RETRY…`) without restarting the full scan.
+- **RINEX Epoch Gap Inspector (`Gap Inspector`):** On-demand dialog to fetch daily RINEX observation files by Station Code, Year, and DOY, visualize a 24-hour timeline bar, and list exact `HH:MM:SS` outage windows.
 
 ---
 
@@ -30,7 +32,7 @@ An autonomous desktop verification engine designed for geodesy and seismology pi
 | **Python** | Python 3.8 – 3.14+ | Python 3.10 – 3.14+ (Ensure "Add to PATH" is checked) |
 | **UI Engine** | PySide6 (Qt6) | PySide6 (Qt6) |
 | **Memory** | Minimum 1 GB RAM (~60 MB active) | Minimum 1 GB RAM (~60 MB active) |
-| **Dependencies** | PySide6, Requests, Certifi | PySide6, Requests, Certifi |
+| **Dependencies** | PySide6, Requests, Certifi, Hatanaka | PySide6, Requests, Certifi, Hatanaka |
 
 ---
 
@@ -111,3 +113,14 @@ Click **Custom Scan** in the top header bar to open the dedicated historical aud
   - Multi-year scans automatically separate reports by year (`<Output_Folder>/<YEAR>/<STATION>/<DOY>.txt`) to prevent DOY collisions.
   - Generates a consolidated **`CUSTOM_SCAN_TOTAL_SUMMARY.txt`** tracking every scanned station-day alongside total scan start time, end time, and elapsed duration.
 - **Automated Post-Scan Gap Audit & Retry:** Automatically parses `CUSTOM_SCAN_TOTAL_SUMMARY.txt` after the initial scan, re-queries CDDIS for every `PARTIAL`, `MISSING`, or `THROTTLED` station-day, rewrites updated `<DOY>.txt` files if missing files are recovered, and appends a recovery audit log to the consolidated summary.
+
+---
+
+## RINEX Epoch Gap Inspector
+
+Click **Gap Inspector** in the top menu bar (next to **Custom Scan**) to inspect exact epoch-level outages for any station and day without interrupting live monitoring:
+
+- **Inputs:** Enter a **Station Code** (e.g., `IISC`), **Year (UTC)**, and **DOY** (`1–366`), then click **Inspect Gaps**.
+- **Summary Pills & 24-Hour Timeline:** Displays **Recorded**, **Missing**, **Completeness %**, and **Gaps** counts alongside a color-coded 24-hour UTC timeline bar (green = recorded epochs, red = gap).
+- **Outage Table:** Lists every gap exceeding `1.5×` the sampling interval with **Outage Start (UTC)**, **Outage End (UTC)**, **Duration**, and **Missing Epochs**.
+- **Hatanaka (`.crx.gz`) Decompression Support:** Automatically uses system `crx2rnx` / `CRX2RNX` when available and falls back to the pure-Python `hatanaka` package (included in `requirements.txt`) so it works out of the box on Linux, macOS, and Windows.

@@ -1188,6 +1188,9 @@ class ArchiveGapAnalyzerDialog(QtWidgets.QDialog):
         if s_doy > e_doy:
             s_doy, e_doy = e_doy, s_doy
 
+        if not getattr(self, "_retry_click_wired", False):
+            self.table.cellClicked.connect(lambda row, col: self._on_live_row_clicked(self.table, row, col))
+            self._retry_click_wired = True
         self.table.setRowCount(0)
         total_days = 0
         gap_days = 0
@@ -2527,6 +2530,451 @@ class CustomScanDialog(QtWidgets.QDialog):
             f"All DOY reports and consolidated summary saved to:\n{summary_path}"
         )
 
+
+class GapInspectorWorker(QtCore.QThread):
+    finished_ok = QtCore.Signal(dict)
+    failed = QtCore.Signal(str)
+    progress_msg = QtCore.Signal(str)
+
+    def __init__(self, session, station, year, doy, parent=None):
+        super().__init__(parent)
+        self.session = session
+        self.station = station.strip().upper()
+        self.year = int(year)
+        self.doy = int(doy)
+
+    def _decompress_bytes(self, fname, raw_bytes):
+        import gzip, shutil, subprocess
+        if fname.lower().endswith(".gz"):
+            data = gzip.decompress(raw_bytes)
+            inner = fname[:-3]
+        else:
+            data = raw_bytes
+            inner = fname
+
+        is_hatanaka = inner.lower().endswith(".crx") or (
+            len(inner) >= 2 and inner[-1].lower() == "d" and inner[-3:-1].isdigit()
+        )
+        if is_hatanaka:
+            exe = shutil.which("crx2rnx") or shutil.which("CRX2RNX")
+            if exe:
+                proc = subprocess.run([exe, "-"], input=data, capture_output=True, timeout=90)
+                if proc.returncode != 0:
+                    err = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"crx2rnx failed: {err or proc.returncode}")
+                data = proc.stdout
+            else:
+                try:
+                    import hatanaka
+                    data = hatanaka.decompress(data)
+                except ImportError:
+                    raise RuntimeError(
+                        "Hatanaka (.crx) file requires either crx2rnx/CRX2RNX or the 'hatanaka' Python package (pip install hatanaka)."
+                    )
+        return data.decode("utf-8", errors="replace")
+
+    def _parse_epochs(self, rnx_text):
+        import datetime as _dt, re as _re
+        r3_pat = _re.compile(r"^>\s*(\d{4})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+([\d.]+)")
+        r2_pat = _re.compile(r"^\s+(\d{2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+([\d.]+)\s+[01]\s")
+        in_header = True
+        epochs = []
+        interval = None
+        for line in rnx_text.splitlines():
+            if in_header:
+                if "INTERVAL" in line:
+                    try:
+                        interval = float(line[:60].strip().split()[0])
+                    except Exception:
+                        pass
+                if "END OF HEADER" in line:
+                    in_header = False
+                continue
+            m = r3_pat.match(line)
+            if m:
+                y, mo, d, h, mi, s = m.groups()
+                sec = int(float(s))
+                us = int(round((float(s) - sec) * 1_000_000))
+                if sec >= 60:
+                    sec = 59
+                epochs.append(_dt.datetime(int(y), int(mo), int(d), int(h), int(mi), sec, min(us, 999999), tzinfo=_dt.timezone.utc))
+                continue
+            m2 = r2_pat.match(line)
+            if m2:
+                yy, mo, d, h, mi, s = m2.groups()
+                y = 2000 + int(yy) if int(yy) < 80 else 1900 + int(yy)
+                sec = int(float(s))
+                us = int(round((float(s) - sec) * 1_000_000))
+                if sec >= 60:
+                    sec = 59
+                epochs.append(_dt.datetime(y, int(mo), int(d), int(h), int(mi), sec, min(us, 999999), tzinfo=_dt.timezone.utc))
+        return epochs, interval
+
+    def _find_rinex_link(self, html_text, st4, yy):
+        import os as _os, re as _re
+        hrefs = _re.findall(r"""href\s*=\s*['"]([^'"]+)['"]""", html_text, flags=_re.IGNORECASE)
+        matches = []
+        for h in hrefs:
+            name = _os.path.basename(h.split("?")[0]).strip()
+            nl = name.lower()
+            if not nl.startswith(st4):
+                continue
+            if (
+                nl.endswith("_mo.crx.gz")
+                or nl.endswith("_mo.rnx.gz")
+                or nl.endswith(f"{yy}d.gz")
+                or nl.endswith(f"{yy}o.gz")
+            ):
+                matches.append(name)
+        if not matches:
+            return None
+        matches = sorted(set(matches), key=lambda s: (0 if "_mo.crx.gz" in s.lower() else 1, 0 if "_mo.rnx.gz" in s.lower() else 1, len(s)))
+        return matches[0]
+
+    def run(self):
+        import requests as _requests
+        try:
+            sess = self.session or _requests.Session()
+            yy = f"{self.year % 100:02d}"
+            doy_str = f"{self.doy:03d}"
+            st4 = self.station[:4].lower()
+
+            search_dirs = [
+                f"https://cddis.nasa.gov/archive/gnss/data/daily/{self.year}/{doy_str}/{yy}d/",
+                f"https://cddis.nasa.gov/archive/gnss/data/daily/{self.year}/{doy_str}/{yy}o/",
+            ]
+            chosen_url = None
+            chosen_file = None
+            for base_url in search_dirs:
+                self.progress_msg.emit(f"Checking {base_url.split('/daily/')[1]} ...")
+                resp = sess.get(base_url, timeout=25, allow_redirects=True)
+                if resp.status_code != 200:
+                    continue
+                hit = self._find_rinex_link(resp.text, st4, yy)
+                if hit:
+                    chosen_url = base_url + hit
+                    chosen_file = hit
+                    break
+
+            if not chosen_file:
+                raise RuntimeError(
+                    f"No daily RINEX file found for {self.station} on {self.year} DOY {doy_str} "
+                    f"(checked {yy}d/ and {yy}o/)."
+                )
+
+            self.progress_msg.emit(f"Downloading {chosen_file} ...")
+            f_resp = sess.get(chosen_url, timeout=90, allow_redirects=True)
+            if f_resp.status_code != 200:
+                raise RuntimeError(f"Failed downloading {chosen_file} (HTTP {f_resp.status_code}).")
+
+            self.progress_msg.emit(f"Decompressing & parsing epochs from {chosen_file} ...")
+            rnx_text = self._decompress_bytes(chosen_file, f_resp.content)
+            epochs, hdr_interval = self._parse_epochs(rnx_text)
+            if not epochs:
+                raise RuntimeError(f"No epoch records could be parsed from {chosen_file}.")
+
+            epochs.sort()
+            deltas = [
+                round((epochs[i] - epochs[i - 1]).total_seconds(), 2)
+                for i in range(1, len(epochs))
+                if (epochs[i] - epochs[i - 1]).total_seconds() > 0
+            ]
+            if hdr_interval and hdr_interval > 0:
+                interval = hdr_interval
+            elif deltas:
+                deltas_sorted = sorted(deltas)
+                interval = deltas_sorted[len(deltas_sorted) // 2]
+            else:
+                interval = 30.0
+
+            expected = int(round(86400.0 / interval))
+            recorded = len(epochs)
+            missing_total = max(0, expected - recorded)
+            completeness = min(100.0, (recorded / expected) * 100.0) if expected > 0 else 0.0
+
+            gaps = []
+            threshold = interval * 1.5
+            for i in range(1, len(epochs)):
+                dt_sec = (epochs[i] - epochs[i - 1]).total_seconds()
+                if dt_sec > threshold:
+                    miss_ep = max(1, int(round(dt_sec / interval)) - 1)
+                    gaps.append({
+                        "start": epochs[i - 1],
+                        "end": epochs[i],
+                        "duration_s": dt_sec,
+                        "missing_epochs": miss_ep,
+                    })
+
+            self.finished_ok.emit({
+                "station": self.station,
+                "year": self.year,
+                "doy": self.doy,
+                "filename": chosen_file,
+                "interval": interval,
+                "expected": expected,
+                "recorded": recorded,
+                "missing": missing_total,
+                "completeness": completeness,
+                "gaps": gaps,
+                "day_start": epochs[0].replace(hour=0, minute=0, second=0, microsecond=0),
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _GapTimelineBar(QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(44)
+        self._gaps = []
+        self._day_start = None
+
+    def set_data(self, day_start, gaps):
+        self._day_start = day_start
+        self._gaps = gaps or []
+        self.update()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        bar_h = 22
+        bar_rect = QtCore.QRectF(0, 0, w, bar_h)
+
+        if self._day_start is None:
+            p.setBrush(QtGui.QColor("#e5e7eb"))
+            p.setPen(QtCore.Qt.NoPen)
+            p.drawRoundedRect(bar_rect, 6, 6)
+            p.setPen(QtGui.QColor("#6b7280"))
+            p.setFont(QtGui.QFont("Sans Serif", 9))
+            p.drawText(bar_rect, QtCore.Qt.AlignCenter, "24-Hour Timeline (run inspection to populate)")
+        else:
+            path = QtGui.QPainterPath()
+            path.addRoundedRect(bar_rect, 6, 6)
+            p.setClipPath(path)
+            p.fillRect(0, 0, w, bar_h, QtGui.QColor("#16a34a"))
+            for g in self._gaps:
+                s_off = max(0.0, (g["start"] - self._day_start).total_seconds())
+                e_off = min(86400.0, (g["end"] - self._day_start).total_seconds())
+                x1 = int((s_off / 86400.0) * w)
+                x2 = max(x1 + 3, int((e_off / 86400.0) * w))
+                p.fillRect(x1, 0, x2 - x1, bar_h, QtGui.QColor("#dc2626"))
+            p.setClipping(False)
+
+        p.setPen(QtGui.QColor("#6b7280"))
+        p.setFont(QtGui.QFont("Sans Serif", 8))
+        for hr in (0, 6, 12, 18, 24):
+            xh = int((hr / 24.0) * (w - 1))
+            lbl = f"{hr:02d}:00"
+            if hr == 0:
+                rect = QtCore.QRect(0, bar_h + 4, 44, 16)
+                align = QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter
+            elif hr == 24:
+                rect = QtCore.QRect(w - 44, bar_h + 4, 44, 16)
+                align = QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter
+            else:
+                rect = QtCore.QRect(xh - 22, bar_h + 4, 44, 16)
+                align = QtCore.Qt.AlignCenter
+            p.drawText(rect, align, lbl)
+
+
+class GapInspectorDialog(QtWidgets.QDialog):
+    def __init__(self, session=None, default_station="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("RINEX Epoch Gap Inspector")
+        self.setMinimumSize(780, 520)
+        self.resize(840, 560)
+        self._session = session
+        self._worker = None
+
+        self.setStyleSheet("""
+            QDialog { background: #f5f5f7; font-family: -apple-system, 'Segoe UI', sans-serif; }
+            QFrame#Card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 10px; }
+            QLineEdit, QSpinBox {
+                background: #ffffff; border: 1px solid #d1d5db; border-radius: 6px;
+                padding: 5px 8px; color: #111827; font-size: 13px;
+            }
+            QLineEdit:focus, QSpinBox:focus { border: 1px solid #0071e3; }
+            QTableWidget {
+                background: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px;
+                gridline-color: #f3f4f6; alternate-background-color: #f9fafb; font-size: 12px;
+            }
+            QHeaderView::section {
+                background: #f9fafb; color: #374151; font-weight: 600;
+                border: none; border-bottom: 1px solid #e5e7eb; padding: 6px;
+            }
+        """)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+
+        # Controls card
+        ctrl_card = QtWidgets.QFrame()
+        ctrl_card.setObjectName("Card")
+        ctrl = QtWidgets.QHBoxLayout(ctrl_card)
+        ctrl.setContentsMargins(14, 10, 14, 10)
+        ctrl.setSpacing(10)
+
+        ctrl.addWidget(QtWidgets.QLabel("<b>Station:</b>"))
+        self.stn_edit = QtWidgets.QLineEdit(default_station or "IISC")
+        self.stn_edit.setFixedWidth(100)
+        self.stn_edit.setPlaceholderText("e.g. IISC")
+        ctrl.addWidget(self.stn_edit)
+
+        now = dt.datetime.now(dt.timezone.utc)
+        ctrl.addWidget(QtWidgets.QLabel("<b>Year:</b>"))
+        self.year_spin = QtWidgets.QSpinBox()
+        self.year_spin.setRange(1990, 2100)
+        self.year_spin.setValue(now.year)
+        ctrl.addWidget(self.year_spin)
+
+        ctrl.addWidget(QtWidgets.QLabel("<b>DOY:</b>"))
+        self.doy_spin = QtWidgets.QSpinBox()
+        self.doy_spin.setRange(1, 366)
+        self.doy_spin.setValue(max(1, now.timetuple().tm_yday - 1))
+        ctrl.addWidget(self.doy_spin)
+
+        self.run_btn = QtWidgets.QPushButton("Inspect Gaps")
+        self.run_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        self.run_btn.setFixedHeight(32)
+        self.run_btn.setStyleSheet(
+            "QPushButton { background:#0071e3; color:white; border:none; border-radius:6px; padding:0 16px; font-weight:600; font-size:13px; }"
+            "QPushButton:hover { background:#005bb5; }"
+            "QPushButton:disabled { background:#9ca3af; }"
+        )
+        self.run_btn.clicked.connect(self._start_inspect)
+        ctrl.addWidget(self.run_btn)
+        ctrl.addStretch()
+        lay.addWidget(ctrl_card)
+
+        # Progress bar (hidden when idle)
+        self.prog = QtWidgets.QProgressBar()
+        self.prog.setRange(0, 0)
+        self.prog.setFixedHeight(5)
+        self.prog.setTextVisible(False)
+        self.prog.setStyleSheet("QProgressBar { border:none; background:#e5e7eb; border-radius:2px; } QProgressBar::chunk { background:#0071e3; border-radius:2px; }")
+        self.prog.hide()
+        lay.addWidget(self.prog)
+
+        # Status & pill summary row
+        self.status_lbl = QtWidgets.QLabel("Enter a Station Code, Year, and DOY, then click Inspect Gaps.")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("color:#4b5563; font-size:12px;")
+        lay.addWidget(self.status_lbl)
+
+        pills_row = QtWidgets.QHBoxLayout()
+        pills_row.setSpacing(8)
+        self._pill_recorded = self._make_pill("Recorded: —", "#f3f4f6", "#374151")
+        self._pill_missing = self._make_pill("Missing: —", "#f3f4f6", "#374151")
+        self._pill_comp = self._make_pill("Completeness: —", "#f3f4f6", "#374151")
+        self._pill_gaps = self._make_pill("Gaps: —", "#f3f4f6", "#374151")
+        for pl in (self._pill_recorded, self._pill_missing, self._pill_comp, self._pill_gaps):
+            pills_row.addWidget(pl)
+        pills_row.addStretch()
+        lay.addLayout(pills_row)
+
+        # Timeline card
+        tl_card = QtWidgets.QFrame()
+        tl_card.setObjectName("Card")
+        tl_lay = QtWidgets.QVBoxLayout(tl_card)
+        tl_lay.setContentsMargins(14, 12, 14, 8)
+        self.timeline = _GapTimelineBar()
+        tl_lay.addWidget(self.timeline)
+        lay.addWidget(tl_card)
+
+        # Outage table
+        self.tbl = QtWidgets.QTableWidget(0, 5)
+        self.tbl.setHorizontalHeaderLabels(["Gap #", "Outage Start (UTC)", "Outage End (UTC)", "Duration", "Missing Epochs"])
+        self.tbl.setAlternatingRowColors(True)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        lay.addWidget(self.tbl, 1)
+
+    def _make_pill(self, text, bg, fg):
+        lbl = QtWidgets.QLabel(text)
+        lbl.setStyleSheet(f"background:{bg}; color:{fg}; border-radius:10px; padding:4px 10px; font-size:12px; font-weight:600;")
+        return lbl
+
+    def _set_pill(self, lbl, text, bg, fg):
+        lbl.setText(text)
+        lbl.setStyleSheet(f"background:{bg}; color:{fg}; border-radius:10px; padding:4px 10px; font-size:12px; font-weight:600;")
+
+    def _fmt_dur(self, sec):
+        s = int(round(sec))
+        h, rem = divmod(s, 3600)
+        m, s = divmod(rem, 60)
+        if h:
+            return f"{h}h {m:02d}m {s:02d}s"
+        if m:
+            return f"{m}m {s:02d}s"
+        return f"{s}s"
+
+    def _start_inspect(self):
+        stn = self.stn_edit.text().strip().upper()
+        if not stn:
+            self.status_lbl.setStyleSheet("color:#dc2626; font-size:12px;")
+            self.status_lbl.setText("Please enter a valid station code.")
+            return
+        self.run_btn.setEnabled(False)
+        self.prog.show()
+        self.tbl.setRowCount(0)
+        self.status_lbl.setStyleSheet("color:#4b5563; font-size:12px;")
+        self.status_lbl.setText(f"Fetching daily RINEX for {stn} ({self.year_spin.value()} DOY {self.doy_spin.value():03d})...")
+
+        self._worker = GapInspectorWorker(self._session, stn, self.year_spin.value(), self.doy_spin.value(), parent=self)
+        self._worker.progress_msg.connect(lambda m: self.status_lbl.setText(m))
+        self._worker.finished_ok.connect(self._on_ok)
+        self._worker.failed.connect(self._on_fail)
+        self._worker.start()
+
+    def _on_ok(self, res):
+        self.run_btn.setEnabled(True)
+        self.prog.hide()
+        self.status_lbl.setStyleSheet("color:#166534; font-size:12px; font-weight:600;")
+        self.status_lbl.setText(
+            f"Loaded {res['filename']}  •  Sampling: {res['interval']:.1f}s  •  "
+            f"Station: {res['station']} ({res['year']} DOY {res['doy']:03d})"
+        )
+        self._set_pill(self._pill_recorded, f"Recorded: {res['recorded']} / {res['expected']}", "#dcfce7", "#166534")
+        miss_bg, miss_fg = ("#fee2e2", "#991b1b") if res["missing"] > 0 else ("#dcfce7", "#166534")
+        self._set_pill(self._pill_missing, f"Missing: {res['missing']}", miss_bg, miss_fg)
+        comp_bg, comp_fg = ("#dcfce7", "#166534") if res["completeness"] >= 99.0 else (("#fef3c7", "#92400e") if res["completeness"] >= 90.0 else ("#fee2e2", "#991b1b"))
+        self._set_pill(self._pill_comp, f"Completeness: {res['completeness']:.2f}%", comp_bg, comp_fg)
+        g_bg, g_fg = ("#fee2e2", "#991b1b") if res["gaps"] else ("#dcfce7", "#166534")
+        self._set_pill(self._pill_gaps, f"Gaps: {len(res['gaps'])}", g_bg, g_fg)
+
+        self.timeline.set_data(res["day_start"], res["gaps"])
+        self.tbl.setRowCount(len(res["gaps"]))
+        for i, g in enumerate(res["gaps"]):
+            vals = [
+                str(i + 1),
+                g["start"].strftime("%H:%M:%S"),
+                g["end"].strftime("%H:%M:%S"),
+                self._fmt_dur(g["duration_s"]),
+                str(g["missing_epochs"]),
+            ]
+            for c, v in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(v)
+                it.setTextAlignment(QtCore.Qt.AlignCenter)
+                self.tbl.setItem(i, c, it)
+
+    def _on_fail(self, msg):
+        self.run_btn.setEnabled(True)
+        self.prog.hide()
+        self.status_lbl.setStyleSheet("color:#dc2626; font-size:12px;")
+        self.status_lbl.setText(f"Error: {msg}")
+        self._set_pill(self._pill_recorded, "Recorded: —", "#f3f4f6", "#374151")
+        self._set_pill(self._pill_missing, "Missing: —", "#f3f4f6", "#374151")
+        self._set_pill(self._pill_comp, "Completeness: —", "#f3f4f6", "#374151")
+        self._set_pill(self._pill_gaps, "Gaps: —", "#f3f4f6", "#374151")
+        self.timeline.set_data(None, [])
+
+
 class ConnectionCheckWorker(QtCore.QThread):
     # emits (status_code, pill_text, detail_report)
     finished_check = QtCore.Signal(str, str, str)
@@ -2767,73 +3215,70 @@ class MainWindow(QtWidgets.QMainWindow):
             .badge-amber { background: #fff3dc; color: #b25e00; }
             .badge-green { background: #eafaf1; color: #1b873f; }
             .badge-red { background: #fee2e2; color: #dc2626; }
-            .code-box { background: #f5f5f7; border: 1px solid #d2d2d7; border-radius: 6px; padding: 4px 8px; font-family: monospace; font-size: 11px; color: #0f172a; word-break: break-all; }
+            .code-box { background: #f5f5f7; border: 1px solid #d2d2d7; border-radius: 6px; padding: 2px 6px; font-family: monospace; font-size: 11px; color: #0f172a; }
             .faq-q { font-weight: 600; color: #0071e3; margin-top: 10px; margin-bottom: 2px; }
             .faq-a { color: #424245; margin-bottom: 10px; }
             ul { margin: 6px 0 6px 18px; padding: 0; }
             li { margin-bottom: 4px; }
         </style>
 
-        <h2>CDDM Operational Guide & Reference</h2>
-        <div class="subtitle">Crustal Dynamics Data Monitor — Geodesy & Seismology GNSS Ingestion Utility</div>
+        <h2>CDDM Operational Guide &amp; Reference</h2>
+        <div class="subtitle">Crustal Dynamics Data Monitor — Geodesy &amp; Seismology GNSS Ingestion Utility (v1.1)</div>
 
         <div class="section-card">
-            <div class="section-title">1. Real-Time Hourly Monitoring</div>
+            <div class="section-title">1. Real-Time Hourly Monitoring &amp; Click-to-Retry</div>
             <p>CDDM tracks NASA CDDIS archive directories in real time to verify that hourly GNSS observation files arrive on schedule without data loss.</p>
             <ul>
-                <li><b>Configuration:</b> Set <b>Data type</b> to <code>Hourly observation</code> and enter four-character IGS station identifiers separated by commas (e.g., <code>IISC, IITK, POL2</code>).</li>
-                <li><b>Live Streaming:</b> When monitoring starts, all slots from <code>Hour 00</code> up to the active hour appear immediately as <span class="badge badge-amber">PENDING</span>. As each hour is verified on CDDIS, the row dynamically updates to <span class="badge badge-green">OK</span> or <span class="badge badge-red">MISSING</span>.</li>
-                <li><b>Smooth Progress Animation:</b> A non-blocking, continuous sliding shimmer indicator provides real-time feedback during multi-threaded network polling.</li>
-                <li><b>Persistent State:</b> Every verified slot is automatically saved to disk in:
-                    <div style="margin-top: 6px;"><span class="code-box">&lt;Station Folders Root&gt;/&lt;STATION&gt;/&lt;DDD&gt;.txt</span></div>
-                    Past verified hours load instantly from local summaries, preventing redundant network sweeps.</li>
+                <li><b>Live Status Table:</b> Shows each hour's status (<span class="badge badge-green">OK</span>, <span class="badge badge-amber">PENDING</span>, <span class="badge badge-red">MISSING</span>) with UTC and local arrival timestamps.</li>
+                <li><b>Click-to-Retry Missing Slots:</b> Click any <span class="badge badge-red">MISSING</span> row in <b>All Stations</b> or a per-station tab to trigger a single-slot background re-scan (<span class="badge badge-amber">RETRY…</span>) without restarting the full monitoring cycle.</li>
             </ul>
         </div>
 
         <div class="section-card">
-            <div class="section-title">2. Offline Archive Gap Audit (Matrix Tool)</div>
-            <p>The <b>📊 Gap Audit</b> utility parses your local historical summaries completely offline without querying NASA servers or experiencing network latency.</p>
+            <div class="section-title">2. RINEX Epoch Gap Inspector <span class="badge badge-blue">NEW</span></div>
+            <p>Open <b>Gap Inspector</b> from the top menu bar (next to <b>Custom Scan</b>) to inspect exact epoch-level outages for any station and day without interrupting live monitoring.</p>
             <ul>
-                <li><b>Station & DOY Range:</b> Audit specific stations or <code>ALL STATIONS</code> across any chosen Julian Day window.</li>
-                <li><b>Interactive Filter View:</b> Toggle between <span class="badge badge-green">✔ Complete (24/24)</span> and <span class="badge badge-red">✖ Missing / Incomplete / Unscanned</span> days with real-time row filtering.</li>
-                <li><b>Filter-Aware CSV Export:</b> The <b>Export CSV</b> button exports strictly the visible, filtered subset of rows to disk.</li>
+                <li><b>Inputs:</b> Enter a <b>Station Code</b> (e.g., <span class="code-box">IISC</span>), <b>Year (UTC)</b>, and <b>DOY</b> (1–366), then click <b>Inspect Gaps</b>.</li>
+                <li><b>Visual Diagnostics:</b> Displays summary pills for <b>Recorded</b>, <b>Missing</b>, <b>Completeness %</b>, and <b>Gaps</b>, a 24-hour UTC timeline bar (green = recorded, red = gap), and an outage table with <b>Start (UTC)</b>, <b>End (UTC)</b>, <b>Duration</b>, and <b>Missing Epochs</b>.</li>
+                <li><b>Hatanaka Decompression:</b> Uses system <span class="code-box">crx2rnx</span> / <span class="code-box">CRX2RNX</span> when installed, and falls back to the pure-Python <span class="code-box">hatanaka</span> package (listed in <span class="code-box">requirements.txt</span>) so <span class="code-box">.crx.gz</span> files work on Linux, macOS, and Windows.</li>
             </ul>
         </div>
 
         <div class="section-card">
-            <div class="section-title">3. Intelligent Gap Re-Check (↻ Recheck Gaps)</div>
-            <p>Clicking <b>↻ Recheck Gaps</b> selectively identifies incomplete past days without rescanning verified data:</p>
+            <div class="section-title">3. Custom Archive Scan &amp; Post-Audit Tool</div>
             <ul>
-                <li><b>Selective Re-Queuing:</b> Automatically skips days with <code>24/24 OK</code> slots, focusing network requests solely on incomplete or missing days.</li>
-                <li><b>Summary Synchronization:</b> When missing files are retrieved from CDDIS, local summaries (<code>&lt;DDD&gt;.txt</code>) update immediately, shifting badges to <span class="badge badge-green">✔ Complete</span>.</li>
+                <li><b>Flexible Date Selection:</b> Scan particular DOYs (e.g., <span class="code-box">120, 125, 130-135</span>) or continuous multi-year ranges without interrupting live monitoring.</li>
+                <li><b>Automated Gap Recovery:</b> Re-checks <span class="badge badge-amber">PARTIAL</span>, <span class="badge badge-red">MISSING</span>, and throttled station-days after the initial scan and logs results in <span class="code-box">CUSTOM_SCAN_TOTAL_SUMMARY.txt</span>.</li>
             </ul>
         </div>
 
         <div class="section-card">
             <div class="section-title">4. Strict 24/24 Verification Standard</div>
-            <p>To eliminate false positives, past Julian Days must account for all 24 slots (<code>24/24 OK</code>) before badge ribbons display green. Days interrupted mid-scan (e.g., <code>10/24 slots</code>) are clearly marked incomplete.</p>
+            <p>To eliminate false positives, past Julian Days must account for all 24 slots (<span class="badge badge-green">24/24 OK</span>) before badge ribbons display green. Days interrupted mid-scan (e.g., 19/24 slots) are clearly marked incomplete.</p>
         </div>
 
         <div class="section-card">
-            <div class="section-title">5. Dynamic Station Hot-Sync & Multi-Timezone Header</div>
+            <div class="section-title">5. Dynamic Station Hot-Sync &amp; Multi-Timezone Header</div>
             <ul>
-                <li><b>Hot-Sync:</b> Add or remove stations during active live scans without restarting. Click the blue <b>⟳ Sync</b> button to add station tabs dynamically.</li>
-                <li><b>Interactive Timezones:</b> Switch between <b>IST</b> (UTC+05:30), <b>UTC</b>, <b>JST</b>, <b>CET</b>, <b>EST</b>, and <b>PST</b>. Scan timestamps and work logs re-project instantly.</li>
+                <li><b>Hot-Sync:</b> Add or remove stations during active live scans without restarting. Click the blue <b>Sync</b> button to add station tabs dynamically.</li>
+                <li><b>Interactive Timezones:</b> Switch between <b>IST (UTC+05:30)</b>, <b>UTC</b>, <b>JST</b>, <b>CET</b>, <b>EST</b>, and <b>PST</b>. Scan timestamps and work logs re-project instantly.</li>
             </ul>
         </div>
 
         <div class="section-card">
             <div class="section-title">6. Frequently Asked Questions (Troubleshooting)</div>
             <div class="faq-q">Q: Why does HYDE show MISSING for all hourly slots?</div>
-            <div class="faq-a">Station <code>HYDE</code> (Hyderabad) uploads only 24-hour daily composite files to CDDIS, not hourly streams. Switch <b>Data type</b> to <code>Daily observation</code> to audit <code>HYDE</code>.</div>
-
+            <div class="faq-a">Station HYDE (Hyderabad) uploads only 24-hour daily composite files to CDDIS, not hourly streams. Switch <b>Data type</b> to <b>Daily observation</b> to audit HYDE.</div>
             <div class="faq-q">Q: What happens if hourly telemetry drops but daily data is intact?</div>
-            <div class="faq-a">If a station experiences an hourly upload outage (e.g., DOY 257), switch to <code>Daily observation (RINEX)</code> to verify the full 24-hour daily archive file (<code>*.crx.gz</code>).</div>
-
+            <div class="faq-a">If a station experiences an hourly upload outage, switch to <b>Daily observation (RINEX)</b> or use <b>Gap Inspector</b> to verify the full 24-hour daily archive (<span class="code-box">*.crx.gz</span>).</div>
+            <div class="faq-q">Q: What if Gap Inspector reports Hatanaka decompression is missing?</div>
+            <div class="faq-a">Install the pure-Python package with <span class="code-box">pip install hatanaka</span> (or re-run <span class="code-box">pip install -r requirements.txt</span>).</div>
             <div class="faq-q">Q: What do the badge colors in Archive History represent?</div>
-            <div class="faq-a">• <span class="badge badge-green">Green (✔)</span>: Fully verified 24/24 hours archived.<br>
-            • <span class="badge badge-red">Red (✖)</span>: Incomplete hours or missing data detected.<br>
-            • <span class="badge" style="background:#adb5bd;color:#212529;">Grey (○)</span>: Unaudited past Julian Day.</div>
+            <div class="faq-a">
+                <span class="badge badge-green">Green (✓)</span>: Fully verified 24/24 hours archived.<br>
+                <span class="badge badge-red">Red (×)</span>: Incomplete hours or missing data detected.<br>
+                <span class="badge">Grey (•)</span>: Unaudited past Julian Day.
+            </div>
         </div>
         """
 
@@ -3115,6 +3560,8 @@ International GNSS Service (IGS).
         """)
         custom_act = menubar.addAction("Custom Scan")
         custom_act.triggered.connect(self.open_custom_scan_dialog)
+        gap_act = menubar.addAction("Gap Inspector")
+        gap_act.triggered.connect(self.open_gap_inspector_dialog)
         help_menu = menubar.addMenu("&Help && Info")
 
         # Right-aligned live CDDIS connection status pill in top header bar
@@ -3631,6 +4078,46 @@ International GNSS Service (IGS).
         self.station_tables = {}
         self.station_tabs.addTab(self.table, "All Stations")
 
+        # Dedicated Completeness Heatmap tab (reads local <STATION>/<DOY>.txt + live cache)
+        self.heatmap_tab = QtWidgets.QWidget()
+        hm_layout = QtWidgets.QVBoxLayout(self.heatmap_tab)
+        hm_layout.setContentsMargins(8, 8, 8, 8)
+        hm_layout.setSpacing(6)
+
+        hm_bar = QtWidgets.QHBoxLayout()
+        hm_lbl = QtWidgets.QLabel("Window:")
+        self.hm_days_combo = QtWidgets.QComboBox()
+        self.hm_days_combo.addItems(["7 days", "14 days", "30 days"])
+        self.hm_days_combo.setCurrentText("14 days")
+        self.hm_days_combo.currentTextChanged.connect(self.refresh_heatmap)
+
+        self.hm_refresh_btn = QtWidgets.QPushButton("↻ Refresh Heatmap")
+        self.hm_refresh_btn.clicked.connect(self.refresh_heatmap)
+
+        hm_legend = QtWidgets.QLabel(
+            "<span style='color:#2e7d32;'>■</span> Complete &nbsp; "
+            "<span style='color:#f59f00;'>■</span> Partial &nbsp; "
+            "<span style='color:#c92a2a;'>■</span> Missing &nbsp; "
+            "<span style='color:#adb5bd;'>■</span> Unchecked"
+        )
+        hm_bar.addWidget(hm_lbl)
+        hm_bar.addWidget(self.hm_days_combo)
+        hm_bar.addWidget(self.hm_refresh_btn)
+        hm_bar.addStretch()
+        hm_bar.addWidget(hm_legend)
+        hm_layout.addLayout(hm_bar)
+
+        self.heatmap_table = QtWidgets.QTableWidget(0, 0)
+        self.heatmap_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.heatmap_table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.heatmap_table.verticalHeader().setVisible(False)
+        self.heatmap_table.cellClicked.connect(self._on_heatmap_cell_clicked)
+        hm_layout.addWidget(self.heatmap_table)
+
+        self.station_tabs.addTab(self.heatmap_tab, "📊 Heatmap")
+        self.station_tabs.currentChanged.connect(self._on_station_tab_changed)
+
+        # Dedicated Completeness Heatmap tab (reads local <STATION>/<DOY>.txt + live cache)
         right.addWidget(status_banner)
 
         # Scanning indicator line aligned beneath heartbeat pill
@@ -4007,6 +4494,12 @@ International GNSS Service (IGS).
     def open_connection_troubleshooter(self):
         dlg = ConnectionTroubleshooterDialog(self, self.session)
         dlg.status_updated.connect(self._set_conn_pill_state)
+        dlg.exec()
+
+    def open_gap_inspector_dialog(self):
+        stns = [s.strip().upper() for s in self.station_input.text().split(',') if s.strip()] if hasattr(self, 'station_input') else []
+        default_stn = stns[0] if stns else 'IISC'
+        dlg = GapInspectorDialog(session=getattr(self, 'session', None), default_station=default_stn, parent=self)
         dlg.exec()
 
     def open_custom_scan_dialog(self):
@@ -4899,6 +5392,8 @@ International GNSS Service (IGS).
             clean_tab_id = re.sub(r"[^A-Za-z0-9]", "", text).upper()
             if text != "All Stations" and (clean_tab_id not in stations or "FEED" in text.upper()):
                 widget = self.station_tabs.widget(i)
+                if hasattr(self, "heatmap_tab") and widget is self.heatmap_tab:
+                    continue
                 self.station_tabs.removeTab(i)
                 for k in list(self.station_tables.keys()):
                     if self.station_tables[k] is widget or k.upper() == "FEED":
@@ -4970,6 +5465,9 @@ International GNSS Service (IGS).
         # 1. Remove tabs that are no longer in target_stations
         idx = 1  # Index 0 is always 'All Stations'
         while idx < self.station_tabs.count():
+            if hasattr(self, "heatmap_tab") and self.station_tabs.widget(idx) is self.heatmap_tab:
+                idx += 1
+                continue
             tab_text = self.station_tabs.tabText(idx)
             cleaned = re.sub(r'^[⚪🟢🔴⚠️\s]+', '', tab_text)
             cleaned = re.sub(r'\(.*?\)', '', cleaned).strip()
@@ -4990,13 +5488,258 @@ International GNSS Service (IGS).
                 self.station_tables[stn_u] = stn_tbl
                 self.station_tabs.addTab(stn_tbl, f"⚪ {stn_u}")
 
+    def _on_station_tab_changed(self, idx):
+        if hasattr(self, "heatmap_tab") and self.station_tabs.widget(idx) is self.heatmap_tab:
+            self.refresh_heatmap()
+
+    def _on_heatmap_cell_clicked(self, row, col):
+        if col == 0:
+            return
+        stn_item = self.heatmap_table.item(row, 0)
+        if not stn_item:
+            return
+        stn_u = stn_item.text().strip().upper()
+        if stn_u in self.station_tables:
+            idx = self.station_tabs.indexOf(self.station_tables[stn_u])
+            if idx >= 0:
+                self.station_tabs.setCurrentIndex(idx)
+
+    def _parse_doy_summary_file(self, path):
+        """Reads <STATION>/<DOY>.txt and returns (ok_count, missing_count, pending_count)."""
+        if not os.path.exists(path):
+            return None
+        import re as _re
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            m_ok = _re.search(r"^\s*-\s*OK\s*:\s*(\d+)", content, _re.MULTILINE | _re.IGNORECASE)
+            m_pa = _re.search(r"^\s*-\s*PARTIAL\s*:\s*(\d+)", content, _re.MULTILINE | _re.IGNORECASE)
+            m_mi = _re.search(r"^\s*-\s*MISSING\s*:\s*(\d+)", content, _re.MULTILINE | _re.IGNORECASE)
+            m_pe = _re.search(r"^\s*-\s*PENDING\s*:\s*(\d+)", content, _re.MULTILINE | _re.IGNORECASE)
+            if m_ok is not None:
+                ok = int(m_ok.group(1))
+                partial = int(m_pa.group(1)) if m_pa else 0
+                miss = (int(m_mi.group(1)) if m_mi else 0) + partial
+                pend = int(m_pe.group(1)) if m_pe else 0
+                return (ok, miss, pend)
+        except Exception:
+            return None
+        return None
+
+    def _on_live_row_clicked(self, table, row, col):
+        """Click-to-retry a single MISSING hour slot in All Stations or a station tab."""
+        if not hasattr(self, "latest_rows") or not self.latest_rows:
+            return
+        # Find the station/slot key stored in UserRole on column 0 of the clicked row
+        item0 = table.item(row, 0)
+        if item0 is None:
+            return
+        meta = item0.data(QtCore.Qt.UserRole)
+        if not meta or not isinstance(meta, dict):
+            return
+        if str(meta.get("status", "")).upper() != "MISSING":
+            return
+
+        stn = str(meta.get("station", "")).upper()
+        slot_dt = meta.get("slot")
+        if not stn or slot_dt is None:
+            return
+
+        if not hasattr(self, "_retry_workers"):
+            self._retry_workers = {}
+        key = (stn, slot_dt.year, slot_dt.timetuple().tm_yday, slot_dt.hour)
+        if key in self._retry_workers:
+            return  # already retrying this slot
+
+        # Visual feedback in the clicked row
+        item0.setToolTip(f"Retrying {stn} DOY {key[2]:03d} Hr {key[3]:02d} UTC...")
+        for c in range(table.columnCount()):
+            it = table.item(row, c)
+            if it is not None and "MISS" in it.text().upper():
+                it.setText("RETRY…")
+                it.setBackground(QtGui.QColor("#fff3cd"))
+                it.setForeground(QtGui.QColor("#664d03"))
+
+        self.log(f"Retrying single slot: {stn} Year {key[1]} DOY {key[2]:03d} Hr {key[3]:02d} UTC...")
+
+        worker = CheckWorker(
+            getattr(self, "session", None),
+            self.type_box.currentText(),
+            [slot_dt],
+            [stn],
+            self.grace.value(),
+            cached_records={},
+            parent=self,
+        )
+        self._retry_workers[key] = worker
+
+        def _done(new_rows, _key=key):
+            self._retry_workers.pop(_key, None)
+            if not new_rows:
+                return
+            nr = new_rows[0]
+            updated = False
+            for idx, old_r in enumerate(self.latest_rows):
+                if (
+                    str(old_r.get("station", "")).upper() == _key[0]
+                    and old_r.get("slot") == nr.get("slot")
+                ):
+                    self.latest_rows[idx] = nr
+                    updated = True
+                    break
+            if updated:
+                self.log(
+                    f"Retry result for {_key[0]} DOY {_key[2]:03d} Hr {_key[3]:02d} UTC: {nr.get('status')}"
+                )
+                self.on_results(list(self.latest_rows))
+
+        def _fail(msg, _key=key):
+            self._retry_workers.pop(_key, None)
+            self.log(f"Retry failed for {_key[0]} DOY {_key[2]:03d} Hr {_key[3]:02d} UTC: {msg}")
+
+        worker.results.connect(_done)
+        worker.failed.connect(_fail)
+        worker.start()
+
+    def _tag_live_row_for_retry(self, table, row_idx, r):
+        """Attach slot metadata & hover tooltip so MISSING rows can be clicked to retry."""
+        item0 = table.item(row_idx, 0)
+        if item0 is None:
+            return
+        meta = {
+            "station": r.get("station"),
+            "slot": r.get("slot"),
+            "status": r.get("status"),
+        }
+        item0.setData(QtCore.Qt.UserRole, meta)
+        if str(r.get("status", "")).upper() == "MISSING":
+            tip = "Missing on last scan — click this row to retry just this hour"
+            for c in range(table.columnCount()):
+                it = table.item(row_idx, c)
+                if it is not None:
+                    it.setToolTip(tip)
+
+    def refresh_heatmap(self):
+        if not hasattr(self, "heatmap_table"):
+            return
+        import datetime as _dt
+        try:
+            days = int(self.hm_days_combo.currentText().split()[0])
+        except Exception:
+            days = 14
+
+        stations = [s.upper() for s in self.parse_stations()]
+        today_utc = _dt.datetime.now(_dt.timezone.utc).date()
+        doys = []
+        for i in range(days - 1, -1, -1):
+            d = today_utc - _dt.timedelta(days=i)
+            doys.append((d.year, d.timetuple().tm_yday, d))
+
+        _rp = self.report_path.text().strip() if hasattr(self, "report_path") else ""
+        root_dir = os.path.expanduser(_rp) if _rp else os.path.expanduser("~/Downloads/CDDM")
+
+        # Build live overlay for today from self.latest_rows
+        live_counts = {}
+        if hasattr(self, "latest_rows") and self.latest_rows:
+            for r in self.latest_rows:
+                try:
+                    stn = str(r.get("station", "")).upper()
+                    st = str(r.get("status", "")).upper()
+                    if not stn:
+                        continue
+                    c = live_counts.setdefault(stn, [0, 0, 0])
+                    if st == "OK":
+                        c[0] += 1
+                    elif "MISS" in st:
+                        c[1] += 1
+                    elif "PEND" in st:
+                        c[2] += 1
+                except Exception:
+                    pass
+
+        self.heatmap_table.setRowCount(len(stations))
+        self.heatmap_table.setColumnCount(1 + len(doys))
+        headers = ["Station"] + [f"{doy:03d}" for _, doy, _ in doys]
+        self.heatmap_table.setHorizontalHeaderLabels(headers)
+
+        c_ok = QtGui.QColor("#2e7d32")
+        c_part = QtGui.QColor("#f59f00")
+        c_miss = QtGui.QColor("#c92a2a")
+        c_unk = QtGui.QColor("#dee2e6")
+        c_txt_light = QtGui.QColor("#ffffff")
+        c_txt_dark = QtGui.QColor("#495057")
+
+        today_doy = today_utc.timetuple().tm_yday
+        for r_idx, stn in enumerate(stations):
+            stn_it = QtWidgets.QTableWidgetItem(stn)
+            fnt = stn_it.font()
+            fnt.setBold(True)
+            stn_it.setFont(fnt)
+            stn_it.setTextAlignment(QtCore.Qt.AlignCenter)
+            self.heatmap_table.setItem(r_idx, 0, stn_it)
+
+            for c_idx, (yr, doy, dt_obj) in enumerate(doys, start=1):
+                stats = None
+                if doy == today_doy and stn in live_counts:
+                    stats = tuple(live_counts[stn])
+                else:
+                    _cand_paths = [
+                        os.path.join(root_dir, stn, f"{doy:03d}.txt"),
+                        os.path.join(root_dir, stn.lower(), f"{doy:03d}.txt"),
+                        os.path.join(os.path.expanduser("~/Downloads/CDDM"), stn, f"{doy:03d}.txt"),
+                    ]
+                    for _p in _cand_paths:
+                        stats = self._parse_doy_summary_file(_p)
+                        if stats is not None:
+                            break
+
+                if stats is None:
+                    bg, fg, label = c_unk, c_txt_dark, "—"
+                    tip = f"{stn} • DOY {doy:03d} ({dt_obj.isoformat()})\nUnchecked (no local summary)"
+                else:
+                    ok, miss, pend = stats
+                    tot = ok + miss + pend
+                    if tot > 0 and miss == 0 and ok > 0:
+                        bg, fg, label = c_ok, c_txt_light, f"{ok}"
+                    elif ok > 0:
+                        bg, fg, label = c_part, c_txt_dark, f"{ok}"
+                    else:
+                        bg, fg, label = c_miss, c_txt_light, "0"
+                    tip = f"{stn} • DOY {doy:03d} ({dt_obj.isoformat()})\nOK: {ok} | Missing: {miss} | Pending: {pend}"
+
+                it = QtWidgets.QTableWidgetItem(label)
+                it.setBackground(bg)
+                it.setForeground(fg)
+                it.setTextAlignment(QtCore.Qt.AlignCenter)
+                it.setToolTip(tip)
+                self.heatmap_table.setItem(r_idx, c_idx, it)
+
+        hh = self.heatmap_table.horizontalHeader()
+        hh.setMinimumSectionSize(20)
+        hh.setDefaultAlignment(QtCore.Qt.AlignCenter)
+        hh.setStyleSheet(
+            "QHeaderView::section { font-size: 9px; font-weight: 600; padding: 2px 1px; }"
+        )
+        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        for col in range(1, 1 + len(doys)):
+            hh.setSectionResizeMode(col, QtWidgets.QHeaderView.Stretch)
+        self.heatmap_table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.heatmap_table.verticalHeader().setDefaultSectionSize(24)
+        self.heatmap_table.setStyleSheet(
+            "QTableWidget::item { font-size: 9px; padding: 0px; }"
+        )
+
     def _prefill_slots(self, stations, slots, is_hourly):
         self.table.setRowCount(0)
         self._sync_station_tabs(stations)
         for stn in stations:
             stn_u = stn.upper()
             if stn_u in self.station_tables:
-                self.station_tables[stn_u].setRowCount(0)
+                _st = self.station_tables[stn_u]
+                if not getattr(_st, '_stn_retry_wired', False):
+                    _st.cellClicked.connect(lambda row, col, t=_st: self._on_live_row_clicked(t, row, col))
+                    _st._stn_retry_wired = True
+                _st.setRowCount(0)
 
         current_tz_name = self.tz_combo.currentText() if hasattr(self, "tz_combo") else "IST (UTC+05:30)"
         active_tz = getattr(self, "TIMEZONES", TIMEZONES).get(current_tz_name, dt.timezone.utc)
@@ -5162,6 +5905,9 @@ International GNSS Service (IGS).
         for r in rows:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
 
+        if not getattr(self.table, '_main_retry_wired', False):
+            self.table.cellClicked.connect(lambda row, col: self._on_live_row_clicked(self.table, row, col))
+            self.table._main_retry_wired = True
         self.table.setRowCount(0)
         
         configured_stns = self.parse_stations()
@@ -5226,6 +5972,7 @@ International GNSS Service (IGS).
                     f.setBold(True)
                     it.setFont(f)
                 self.table.setItem(row_idx, j, it)
+                self._tag_live_row_for_retry(self.table, row_idx, r)
 
                 if stn_tbl is not None:
                     it_stn = QtWidgets.QTableWidgetItem(v)
@@ -5236,10 +5983,13 @@ International GNSS Service (IGS).
                         f_stn.setBold(True)
                         it_stn.setFont(f_stn)
                     stn_tbl.setItem(stn_row_idx, j, it_stn)
+                    self._tag_live_row_for_retry(stn_tbl, stn_row_idx, r)
 
             row_idx += 1
 
         for idx in range(1, self.station_tabs.count()):
+            if hasattr(self, "heatmap_tab") and self.station_tabs.widget(idx) is self.heatmap_tab:
+                continue
             tab_text = self.station_tabs.tabText(idx)
             # Strip emojis, symbols, and parenthetical notes to keep the exact station code
             cleaned = re.sub(r'^[⚪🟢🔴⚠️\s]+', '', tab_text)

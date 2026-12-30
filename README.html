@@ -557,6 +557,17 @@ cd CDDM</code></pre>
       </div>
     </div>
 
+
+      <div style="margin-top: 28px; padding: 18px 20px; border-radius: 12px; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.2);">
+        <h2 style="color: #f8fafc; font-size: 1.35rem; margin-bottom: 10px;">RINEX Epoch Gap Inspector &amp; Click-to-Retry</h2>
+        <ul style="color: #cbd5e1; line-height: 1.65; margin: 0 0 0 18px;">
+          <li><strong>Click-to-Retry Missing Slots:</strong> Click any <code>MISSING</code> row in <em>All Stations</em> or a per-station tab to trigger a single-slot background re-scan (<code>RETRY…</code>) without interrupting live monitoring.</li>
+          <li><strong>On-Demand Epoch Gap Inspector:</strong> Open <strong>Gap Inspector</strong> from the top menu bar (next to <strong>Custom Scan</strong>), enter a <strong>Station Code</strong>, <strong>Year (UTC)</strong>, and <strong>DOY</strong>, and inspect exact <code>HH:MM:SS</code> outage windows.</li>
+          <li><strong>Visual Diagnostics:</strong> Shows pill badges for <em>Recorded</em>, <em>Missing</em>, <em>Completeness %</em>, and <em>Gaps</em>, a 24-hour UTC timeline bar (green = recorded, red = gap), and a full outage table.</li>
+          <li><strong>Hatanaka Support (<code>.crx.gz</code>):</strong> Uses system <code>crx2rnx</code>/<code>CRX2RNX</code> when available, with an automatic fallback to the pure-Python <code>hatanaka</code> package listed in <code>requirements.txt</code>.</li>
+        </ul>
+      </div>
+
 <section id="tab-about" class="page-section">
       <h2>Author & Project Information</h2>
       <div class="contact-card">
